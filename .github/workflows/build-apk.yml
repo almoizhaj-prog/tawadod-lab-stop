@@ -186,14 +186,41 @@ jobs:
           EOF
 
       - name: Update AndroidManifest permissions and components
-        run: |
-          python3 - << 'PY'
-          from pathlib import Path
+   run: |
+    python3 - << 'PY'
+    from pathlib import Path
 
-          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
-          xml = manifest_path.read_text(encoding="utf-8")
+    manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+    xml = manifest_path.read_text(encoding="utf-8")
 
-          perms = [
-              "android.permission.WAKE_LOCK",
-              "android.permission.SCHEDULE_EXACT_ALARM",
-              "android.permission.USE_EXACT
+    perms = [
+        "android.permission.WAKE_LOCK",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.USE_EXACT_ALARM",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+    ]
+    for p in perms:
+        tag = f'<uses-permission android:name="{p}" />'
+        if tag not in xml:
+            xml = xml.replace("<application", f"{tag}\n    <application", 1)
+
+    components = """
+    <receiver
+        android:name=".AlarmReceiver"
+        android:enabled="true"
+        android:exported="false" />
+    <service
+        android:name=".AlarmForegroundService"
+        android:enabled="true"
+        android:exported="false"
+        android:foregroundServiceType="mediaPlayback" />
+    </application>"""
+
+    if "AlarmForegroundService" not in xml:
+        xml = xml.replace("</application>", components, 1)
+
+    manifest_path.write_text(xml, encoding="utf-8")
+    PY
