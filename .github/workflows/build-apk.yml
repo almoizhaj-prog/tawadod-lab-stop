@@ -8,6 +8,9 @@ on:
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -17,7 +20,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          
 
       - name: Install Capacitor dependencies
         run: npm install
@@ -29,7 +31,12 @@ jobs:
           java-version: "17"
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          set -e
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/tools/bin:$ANDROID_HOME/platform-tools:$PATH"
+          mkdir -p "$ANDROID_HOME/licenses"
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
 
       - name: Add Android platform if missing
         run: |
@@ -38,19 +45,53 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Copy default alarm sound to Android raw resources
+      - name: Copy default alarm sound to Android raw
         run: |
           mkdir -p android/app/src/main/res/raw
           if [ -f "www/alarm.mp3" ]; then
-            cp www/alarm.mp3 android/app/src/main/res/raw/alarm_default.mp3
+            cp www/alarm.mp3 android/app/src/main/res/raw/alarm.mp3
           fi
 
       - name: Inject native alarm classes
         run: |
+          set -e
           PKG_DIR="android/app/src/main/java/com/tawadod/lab"
           mkdir -p "$PKG_DIR"
 
-          cat << 'EOF' > "$PKG_DIR/AlarmSoundService.java"
+          cat << 'EOF' > "$PKG_DIR/AlarmReceiver.java"
+          package com.tawadod.lab;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.os.PowerManager;
+
+          public class AlarmReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                  PowerManager.WakeLock wakeLock = null;
+                  if (pm != null) {
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TawadodLab:AlarmWakeLock");
+                      wakeLock.acquire(60 * 1000L);
+                  }
+
+                  Intent serviceIntent = new Intent(context, AlarmForegroundService.class);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      context.startForegroundService(serviceIntent);
+                  } else {
+                      context.startService(serviceIntent);
+                  }
+
+                  if (wakeLock != null && wakeLock.isHeld()) {
+                      wakeLock.release();
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG_DIR/AlarmForegroundService.java"
           package com.tawadod.lab;
 
           import android.app.Notification;
@@ -59,234 +100,87 @@ jobs:
           import android.app.PendingIntent;
           import android.app.Service;
           import android.content.Intent;
-          import android.media.AudioAttributes;
           import android.media.MediaPlayer;
-          import android.media.RingtoneManager;
-          import android.net.Uri;
           import android.os.Build;
           import android.os.IBinder;
-          import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
 
-          public class AlarmSoundService extends Service {
+          public class AlarmForegroundService extends Service {
               public static final String CHANNEL_ID = "tawadod_alarm_channel";
-              public static final String ACTION_STOP = "com.tawadod.lab.STOP_ALARM";
-              private MediaPlayer player;
-              private PowerManager.WakeLock wakeLock;
+              private MediaPlayer mediaPlayer;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  createNotificationChannel();
+              }
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-                      int stopSlot = intent.getIntExtra("slot", 0);
-                      NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                      if (nm != null && stopSlot > 0) {
-                          nm.cancel(1000 + stopSlot);
-                      }
-                      stopAlarm();
-                      return START_NOT_STICKY;
-                  }
-
-                  int slot = intent != null ? intent.getIntExtra("slot", 1) : 1;
-                  String title = intent != null && intent.getStringExtra("title") != null
-                          ? intent.getStringExtra("title") : "معمل تودد الطبي";
-                  String note = intent != null && intent.getStringExtra("note") != null
-                          ? intent.getStringExtra("note") : "حان وقت التنبيه";
-
-                  createChannel();
-
-                  Intent stopIntent = new Intent(this, AlarmSoundService.class);
-                  stopIntent.setAction(ACTION_STOP);
-                  stopIntent.putExtra("slot", slot);
-                  PendingIntent stopPi = PendingIntent.getService(
-                          this, 100 + slot, stopIntent,
-                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent pendingIntent = PendingIntent.getActivity(
+                      this, 0, openIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
-                  Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
-                          .setContentTitle(title)
-                          .setContentText(note)
-                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                          .setPriority(NotificationCompat.PRIORITY_MAX)
-                          .setCategory(NotificationCompat.CATEGORY_ALARM)
-                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "إيقاف التنبيه", stopPi)
-                          .setAutoCancel(false)
-                          .setOngoing(true)
-                          .build();
+                  Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("معمل تودد الطبي")
+                      .setContentText("تنبيه المؤقت نشط في الخلفية")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentIntent(pendingIntent)
+                      .setOngoing(true)
+                      .build();
 
-                  startForeground(1000 + slot, notif);
+                  startForeground(1001, notification);
 
-                  NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                  if (nm != null) {
-                      nm.notify(1000 + slot, notif);
-                  }
-
-                  acquireWakeLock();
-                  playAlarmSound();
-                  return START_NOT_STICKY;
-              }
-
-              private void playAlarmSound() {
-                  stopPlayerOnly();
-                  int resId = getResources().getIdentifier("alarm_default", "raw", getPackageName());
-                  Uri uri = resId != 0
-                          ? Uri.parse("android.resource://" + getPackageName() + "/" + resId)
-                          : RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-                  if (uri == null) {
-                      uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-                  }
-                  player = new MediaPlayer();
                   try {
-                      player.setAudioAttributes(new AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_ALARM)
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .build());
-                      player.setDataSource(this, uri);
-                      player.setLooping(true);
-                      player.prepare();
-                      player.start();
+                      int resId = getResources().getIdentifier("alarm", "raw", getPackageName());
+                      if (resId != 0 && mediaPlayer == null) {
+                          mediaPlayer = MediaPlayer.create(this, resId);
+                          if (mediaPlayer != null) {
+                              mediaPlayer.setLooping(false);
+                              mediaPlayer.start();
+                              mediaPlayer.setOnCompletionListener(mp -> {
+                                  mp.release();
+                                  mediaPlayer = null;
+                                  stopForeground(true);
+                                  stopSelf();
+                              });
+                          }
+                      }
                   } catch (Exception ignored) {}
+
+                  return START_STICKY;
               }
 
-              private void acquireWakeLock() {
-                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                  if (pm != null && wakeLock == null) {
-                      wakeLock = pm.newWakeLock(
-                              PowerManager.PARTIAL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                              "TawadodLab:AlarmWakeLock"
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel channel = new NotificationChannel(
+                          CHANNEL_ID,
+                          "تنبيهات معمل تودد",
+                          NotificationManager.IMPORTANCE_HIGH
                       );
-                      wakeLock.acquire(60 * 1000L);
+                      channel.setDescription("قناة تنبيه المؤقت والخدمة الخلفية");
+                      NotificationManager manager = getSystemService(NotificationManager.class);
+                      if (manager != null) {
+                          manager.createNotificationChannel(channel);
+                      }
                   }
-              }
-
-              private void stopPlayerOnly() {
-                  if (player != null) {
-                      try {
-                          if (player.isPlaying()) player.stop();
-                          player.release();
-                      } catch (Exception ignored) {}
-                      player = null;
-                  }
-              }
-
-              private void stopAlarm() {
-                  stopPlayerOnly();
-                  if (wakeLock != null && wakeLock.isHeld()) {
-                      try { wakeLock.release(); } catch (Exception ignored) {}
-                  }
-                  stopForeground(true);
-                  stopSelf();
               }
 
               @Override
               public void onDestroy() {
-                  stopPlayerOnly();
+                  if (mediaPlayer != null) {
+                      mediaPlayer.release();
+                      mediaPlayer = null;
+                  }
                   super.onDestroy();
               }
 
               @Override
               public IBinder onBind(Intent intent) {
                   return null;
-              }
-
-              private void createChannel() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel ch = new NotificationChannel(
-                              CHANNEL_ID, "تنبيهات معمل تودد الطبي", NotificationManager.IMPORTANCE_HIGH
-                      );
-                      ch.setDescription("تنبيهات الساعات الأربع حتى في وضع السكون");
-                      NotificationManager nm = getSystemService(NotificationManager.class);
-                      if (nm != null) nm.createNotificationChannel(ch);
-                  }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > "$PKG_DIR/LabAlarmReceiver.java"
-          package com.tawadod.lab;
-
-          import android.content.BroadcastReceiver;
-          import android.content.Context;
-          import android.content.Intent;
-          import androidx.core.content.ContextCompat;
-
-          public class LabAlarmReceiver extends BroadcastReceiver {
-              @Override
-              public void onReceive(Context context, Intent intent) {
-                  Intent svc = new Intent(context, AlarmSoundService.class);
-                  svc.putExtra("slot", intent.getIntExtra("slot", 1));
-                  svc.putExtra("title", intent.getStringExtra("title"));
-                  svc.putExtra("note", intent.getStringExtra("note"));
-                  ContextCompat.startForegroundService(context, svc);
-              }
-          }
-          EOF
-
-          cat << 'EOF' > "$PKG_DIR/LabAlarmPlugin.java"
-          package com.tawadod.lab;
-
-          import android.app.AlarmManager;
-          import android.app.PendingIntent;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.os.Build;
-          import com.getcapacitor.JSObject;
-          import com.getcapacitor.Plugin;
-          import com.getcapacitor.PluginCall;
-          import com.getcapacitor.PluginMethod;
-          import com.getcapacitor.annotation.CapacitorPlugin;
-
-          @CapacitorPlugin(name = "LabAlarm")
-          public class LabAlarmPlugin extends Plugin {
-
-              @PluginMethod
-              public void scheduleAlarm(PluginCall call) {
-                  int slot = call.getInt("slot", 1);
-                  long delayMs = call.getLong("delayMs", 0L);
-                  String title = call.getString("title", "ساعة " + slot);
-                  String note = call.getString("note", "");
-                  long triggerAt = System.currentTimeMillis() + Math.max(1000L, delayMs);
-
-                  Context ctx = getContext();
-                  AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-                  PendingIntent pi = buildPendingIntent(ctx, slot, title, note);
-
-                  if (am != null) {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi);
-                      } else {
-                          am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi);
-                      }
-                  }
-
-                  JSObject res = new JSObject();
-                  res.put("scheduledAt", triggerAt);
-                  call.resolve(res);
-              }
-
-              @PluginMethod
-              public void cancelAlarm(PluginCall call) {
-                  int slot = call.getInt("slot", 1);
-                  Context ctx = getContext();
-                  AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-                  PendingIntent pi = buildPendingIntent(ctx, slot, "", "");
-                  if (am != null) am.cancel(pi);
-
-                  Intent stopSvc = new Intent(ctx, AlarmSoundService.class);
-                  stopSvc.setAction(AlarmSoundService.ACTION_STOP);
-                  stopSvc.putExtra("slot", slot);
-                  ctx.startService(stopSvc);
-                  call.resolve();
-              }
-
-              private PendingIntent buildPendingIntent(Context ctx, int slot, String title, String note) {
-                  Intent intent = new Intent(ctx, LabAlarmReceiver.class);
-                  intent.putExtra("slot", slot);
-                  intent.putExtra("title", title);
-                  intent.putExtra("note", note);
-                  return PendingIntent.getBroadcast(
-                          ctx, 200 + slot, intent,
-                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
               }
           }
           EOF
@@ -295,69 +189,11 @@ jobs:
         run: |
           python3 - << 'PY'
           from pathlib import Path
-          p = Path("android/app/src/main/AndroidManifest.xml")
-          txt = p.read_text(encoding="utf-8")
+
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          xml = manifest_path.read_text(encoding="utf-8")
 
           perms = [
-              '<uses-permission android:name="android.permission.WAKE_LOCK" />',
-              '<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />',
-              '<uses-permission android:name="android.permission.USE_EXACT_ALARM" />',
-              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
-              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />',
-              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
-          ]
-          for perm in perms:
-              if perm not in txt:
-                  txt = txt.replace("<application", perm + "\n    <application", 1)
-
-          comps = """
-          <receiver android:name="com.tawadod.lab.LabAlarmReceiver" android:exported="false" />
-          <service
-              android:name="com.tawadod.lab.AlarmSoundService"
-              android:exported="false"
-              android:foregroundServiceType="mediaPlayback" />
-          """
-          if "AlarmSoundService" not in txt:
-              txt = txt.replace("</application>", comps + "\n    </application>", 1)
-
-          p.write_text(txt, encoding="utf-8")
-          PY
-
-      - name: Register LabAlarmPlugin in MainActivity
-        run: |
-          MAIN_JAVA="android/app/src/main/java/com/tawadod/lab/MainActivity.java"
-          if [ -f "$MAIN_JAVA" ]; then
-            python3 - << 'PY'
-          from pathlib import Path
-          p = Path("android/app/src/main/java/com/tawadod/lab/MainActivity.java")
-          txt = p.read_text(encoding="utf-8")
-          if "LabAlarmPlugin" not in txt:
-              txt = txt.replace(
-                  "import com.getcapacitor.BridgeActivity;",
-                  "import com.getcapacitor.BridgeActivity;\nimport android.os.Bundle;",
-                  1
-              )
-              txt = txt.replace(
-                  "public class MainActivity extends BridgeActivity {}",
-                  """public class MainActivity extends BridgeActivity {
-                    @Override
-                    public void onCreate(Bundle savedInstanceState) {
-                      registerPlugin(LabAlarmPlugin.class);
-                      super.onCreate(savedInstanceState);
-                    }
-                  }""",
-                  1
-              )
-              p.write_text(txt, encoding="utf-8")
-          PY
-          fi
-
-      - name: Build Debug APK
-        working-directory: android
-        run: chmod +x gradlew && ./gradlew assembleDebug
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tawadod-lab-alarm-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+              "android.permission.WAKE_LOCK",
+              "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.USE_EXACT
